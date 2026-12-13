@@ -1,0 +1,244 @@
+# Builds Harbor for Windows from the private BoatHarbor/Harbor source and publishes it here.
+#
+# Why here: this repository is public, so GitHub's Windows runners cost nothing. The Harbor
+# source repository is private and its own release-windows workflow uses paid minutes.
+# The source is checked out with a read-only deploy key and never committed here;
+# only the finished installers are published. Build logs here are public.
+#
+#   Actions -> build-harbor-windows -> Run workflow -> tag: v1.0.4-beta.3
+#
+# The tag must already exist in BoatHarbor/Harbor, and its version must match
+# pc-android/src-tauri/tauri.conf.json there (base 1.0.4 or the full 1.0.4-beta.3).
+# A tag like v1.0.4-beta.3 is published as a prerelease (beta channel).
+#
+# Secrets this repository needs (Settings -> Secrets and variables -> Actions):
+#   HARBOR_SOURCE_DEPLOY_KEY            private half of a read-only deploy key on BoatHarbor/Harbor
+#   TAURI_SIGNING_PRIVATE_KEY           the updater signing key (same one as in BoatHarbor/Harbor)
+#   TAURI_SIGNING_PRIVATE_KEY_PASSWORD  its password (may be empty)
+name: build-harbor-windows
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Harbor tag to build, e.g. v1.0.4-beta.3"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-harbor-windows-${{ inputs.tag }}
+  cancel-in-progress: false
+
+env:
+  NODE_OPTIONS: --max-old-space-size=6144
+
+jobs:
+  build-windows:
+    name: Build and publish ${{ inputs.tag }}
+    runs-on: windows-latest
+    timeout-minutes: 180
+    defaults:
+      run:
+        working-directory: src/pc-android
+
+    steps:
+      - name: Check inputs and secrets
+        working-directory: .
+        shell: bash
+        env:
+          TAG: ${{ inputs.tag }}
+          HAS_SOURCE_KEY: ${{ secrets.HARBOR_SOURCE_DEPLOY_KEY != '' }}
+          HAS_SIGNING_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY != '' }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]]; then
+            echo "::error::Tag $TAG is not like v1.2.3 or v1.2.3-beta.1."; exit 1
+          fi
+          if [ "$HAS_SOURCE_KEY" != "true" ]; then
+            echo "::error::HARBOR_SOURCE_DEPLOY_KEY is not set, so the private Harbor source can't be checked out."; exit 1
+          fi
+          if [ "$HAS_SIGNING_KEY" != "true" ]; then
+            echo "::error::TAURI_SIGNING_PRIVATE_KEY is not set. Installed copies refuse unsigned updates."; exit 1
+          fi
+
+      - uses: actions/checkout@v4
+        with:
+          repository: BoatHarbor/Harbor
+          ref: refs/tags/${{ inputs.tag }}
+          ssh-key: ${{ secrets.HARBOR_SOURCE_DEPLOY_KEY }}
+          path: src
+
+      - name: Read the version and release notes
+        id: meta
+        shell: bash
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          app_version="$(node -p "require('./src-tauri/tauri.conf.json').version")"
+          [[ "$TAG" =~ ^v([0-9]+\.[0-9]+\.[0-9]+) ]]
+          if [ "${TAG#v}" != "$app_version" ] && [ "${BASH_REMATCH[1]}" != "$app_version" ]; then
+            echo "::error::Tag $TAG is version ${TAG#v} but src-tauri/tauri.conf.json says $app_version."; exit 1
+          fi
+          echo "version=$app_version" >> "$GITHUB_OUTPUT"
+          channel=stable
+          if [[ "$TAG" == *-beta* ]]; then channel=beta; fi
+          echo "channel=$channel" >> "$GITHUB_OUTPUT"
+          echo "HARBOR_CHANNEL=$channel" >> "$GITHUB_ENV"
+          # The exact tag, so a fresh install doesn't offer its own release as an update.
+          echo "HARBOR_RELEASE_TAG=$TAG" >> "$GITHUB_ENV"
+          # Annotated tag message -> release notes (checkout fetched only the commit).
+          git fetch --force --depth=1 origin "refs/tags/$TAG:refs/tags/$TAG"
+          notes="$(git tag -l --format='%(contents)' "$TAG" | sed '/-----BEGIN PGP SIGNATURE-----/,$d')"
+          if [ -z "$(printf '%s' "$notes" | tr -d '[:space:]')" ]; then notes="Harbor $app_version"; fi
+          printf '%s\n' "$notes" > "$RUNNER_TEMP/notes.md"
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            src/pc-android/harbor-core
+            src/pc-android/src-tauri
+            src/pc-android/installer/src-tauri
+
+      - uses: pnpm/action-setup@v4
+        with:
+          package_json_file: src/pc-android/package.json
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: src/pc-android/pnpm-lock.yaml
+
+      - name: Install JS deps
+        run: pnpm install --frozen-lockfile
+
+      - name: Fetch libmpv
+        run: pnpm run setup:libmpv
+
+      - name: Stage the VC++ runtime
+        run: pnpm run setup:vcruntime
+
+      - name: Fetch mpv
+        run: pnpm run setup:mpv
+
+      - name: Fetch external binaries
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p src-tauri/binaries
+          cd src-tauri/binaries
+          TARGET=x86_64-pc-windows-msvc
+          curl --retry 6 --retry-delay 4 --retry-all-errors -L "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe" -o "yt-dlp-${TARGET}.exe"
+          curl --retry 6 --retry-delay 4 --retry-all-errors -L "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl-shared.zip" -o ffmpeg.zip
+          rm -rf ffmpeg-unzip ffmpeg-shared
+          powershell.exe -NoProfile -Command "Expand-Archive -LiteralPath ffmpeg.zip -DestinationPath ffmpeg-unzip -Force"
+          bin="$(dirname "$(find ffmpeg-unzip -type f -path '*/bin/ffmpeg.exe' -print -quit)")"
+          mkdir ffmpeg-shared
+          cp "$bin"/*.dll ffmpeg-shared/
+          mv "$bin/ffmpeg.exe" "ffmpeg-${TARGET}.exe"
+          mv "$bin/ffprobe.exe" "ffprobe-${TARGET}.exe"
+          rm -rf ffmpeg.zip ffmpeg-unzip
+          smoke="$RUNNER_TEMP/ffmpeg-smoke"
+          rm -rf "$smoke" && mkdir -p "$smoke"
+          cp ffmpeg-shared/*.dll "$smoke/"
+          cp "ffmpeg-${TARGET}.exe" "$smoke/ffmpeg.exe"
+          cp "ffprobe-${TARGET}.exe" "$smoke/ffprobe.exe"
+          "$smoke/ffmpeg.exe" -hide_banner -version | sed -n 1p
+          "$smoke/ffprobe.exe" -hide_banner -version | sed -n 1p
+
+      - name: Leave out assets Windows never loads
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -v public/mp-wasm/vision_wasm_nosimd_internal.js public/mp-wasm/vision_wasm_nosimd_internal.wasm
+          mkdir -p src-tauri/resources/pokemon-engine
+          echo "Game engine not included in this build." > src-tauri/resources/pokemon-engine/README.txt
+          rm -rf src-tauri/target/moonshine-toolchain
+          cat > src/lib/music/miku-artwork.ts <<'TS'
+          import type { MikuModel } from "./miku-models";
+
+          export type MikuArtworkSet = {
+            portrait: string;
+            idle: string;
+            motion: string;
+            eyes: string;
+            dances: readonly [string, string];
+          };
+          const BLANK = "data:image/gif;base64,R0lGODlhAQABAAAAACH5BAEKAAEALAAAAAABAAEAAAICTAEAOw==";
+          const SET: MikuArtworkSet = { portrait: BLANK, idle: BLANK, motion: BLANK, eyes: BLANK, dances: [BLANK, BLANK] };
+          export const MIKU_ARTWORK: Record<MikuModel, MikuArtworkSet> = { classic: SET, retro: SET, modern: SET };
+          TS
+          if grep -rl "assets/music/miku-" src --include='*.ts' --include='*.tsx'; then
+            echo "Miku artwork is still imported somewhere else" >&2; exit 1
+          fi
+
+      - name: Stage the extensions runtime
+        continue-on-error: true
+        shell: bash
+        run: node scripts/capstan-stage.mjs
+
+      - name: Build the Shipyard installer
+        shell: pwsh
+        env:
+          CARGO_BUILD_JOBS: 2
+          CARGO_PROFILE_RELEASE_LTO: thin
+          VITE_HARBOR_DISABLED_FEATURES: music,games
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $channel = '${{ steps.meta.outputs.channel }}'
+          powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-shipyard.ps1 -RebuildApp -Channel $channel
+          if ($LASTEXITCODE -ne 0) { throw 'Shipyard build failed' }
+          New-Item -ItemType Directory -Force -Path release-out, update-out | Out-Null
+          Copy-Item -LiteralPath installer/src-tauri/target/release/Harbor-Setup-Windows.exe -Destination release-out/
+          $version = '${{ steps.meta.outputs.version }}'
+          Copy-Item -LiteralPath "installer/src-tauri/target/release/harbor-shipyard-v$version-$channel-windows.exe" -Destination update-out/
+          Get-FileHash release-out/Harbor-Setup-Windows.exe -Algorithm SHA256 | Format-List
+
+      - name: Sign the update installer
+        shell: bash
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          exe="$(find update-out -type f -name 'harbor-shipyard-v*.exe' -print -quit)"
+          clean() { node -e 'process.stdout.write((process.env[process.argv[1]] ?? "").replace(/^﻿/, "").replace(/[\r\n]+$/, ""))' "$1"; }
+          TAURI_SIGNING_PRIVATE_KEY="$(clean TAURI_SIGNING_PRIVATE_KEY)"
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD="$(clean TAURI_SIGNING_PRIVATE_KEY_PASSWORD)"
+          export TAURI_SIGNING_PRIVATE_KEY TAURI_SIGNING_PRIVATE_KEY_PASSWORD
+          if [ -n "${TAURI_SIGNING_PRIVATE_KEY_PASSWORD:-}" ]; then
+            pnpm tauri signer sign "$exe"
+          else
+            pnpm tauri signer sign "$exe" --password=
+          fi
+          test -s "$exe.sig"
+
+      - name: Publish the release here
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          CHANNEL: ${{ steps.meta.outputs.channel }}
+        run: |
+          set -euo pipefail
+          title="Harbor $TAG"
+          flags=()
+          if [ "$CHANNEL" = "beta" ]; then flags+=(--prerelease --latest=false); fi
+          assets=(update-out/harbor-shipyard-v*.exe update-out/harbor-shipyard-v*.exe.sig release-out/Harbor-Setup-Windows.exe)
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" "${assets[@]}" --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            gh release create "$TAG" "${assets[@]}" --repo "$GITHUB_REPOSITORY" \
+              --title "$title" --notes-file "$RUNNER_TEMP/notes.md" "${flags[@]}"
+          fi
+          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json url,isPrerelease,assets \
+            --jq '"\(.url) prerelease=\(.isPrerelease) assets=\([.assets[].name] | join(", "))"'
