@@ -5,11 +5,16 @@
 # The source is checked out with a read-only deploy key and never committed here;
 # only the finished installers are published. Build logs here are public.
 #
-#   Actions -> build-harbor-windows -> Run workflow -> tag: v1.0.4-beta.3
+#   Actions -> build-harbor-windows -> Run workflow -> tag: v1.0.4.10
 #
-# The tag must already exist in BoatHarbor/Harbor, and its version must match
-# pc-android/src-tauri/tauri.conf.json there (base 1.0.4 or the full 1.0.4-beta.3).
-# A tag like v1.0.4-beta.3 is published as a prerelease (beta channel).
+# The tag must already exist in BoatHarbor/Harbor, and its first three numbers must match
+# pc-android/src-tauri/tauri.conf.json there (1.0.4). Releases are numbered v1.0.4.N: the
+# fourth number goes up by one every release and they are published as Latest (stable).
+# Old-style tags like v1.0.4-beta.3 still build and are published as a prerelease (beta).
+#
+# BRIDGE_TAGS (below) lists four-part tags that are also published once as a hidden
+# prerelease v<base>-beta.<N> with the same files, so installs made before four-part
+# versions existed (they only read -beta.N tags) can update in place one last time.
 #
 # Secrets this repository needs (Settings -> Secrets and variables -> Actions):
 #   HARBOR_SOURCE_DEPLOY_KEY            private half of a read-only deploy key on BoatHarbor/Harbor
@@ -21,7 +26,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Harbor tag to build, e.g. v1.0.4-beta.3"
+        description: "Harbor tag to build, e.g. v1.0.4.10"
         required: true
         type: string
 
@@ -34,6 +39,9 @@ concurrency:
 
 env:
   NODE_OPTIONS: --max-old-space-size=6144
+  # Space-separated. v1.0.4.10 is the first four-part release; 1.0.4-beta.9 and older read it
+  # through the bridge copy v1.0.4-beta.10.
+  BRIDGE_TAGS: v1.0.4.10
 
 jobs:
   build-windows:
@@ -54,8 +62,8 @@ jobs:
           HAS_SIGNING_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY != '' }}
         run: |
           set -euo pipefail
-          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]]; then
-            echo "::error::Tag $TAG is not like v1.2.3 or v1.2.3-beta.1."; exit 1
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(\.[0-9]+|-[0-9A-Za-z.]+)?$ ]]; then
+            echo "::error::Tag $TAG is not like v1.0.4.10 (or the old v1.2.3-beta.1)."; exit 1
           fi
           if [ "$HAS_SOURCE_KEY" != "true" ]; then
             echo "::error::HARBOR_SOURCE_DEPLOY_KEY is not set, so the private Harbor source can't be checked out."; exit 1
@@ -230,9 +238,9 @@ jobs:
           CHANNEL: ${{ steps.meta.outputs.channel }}
         run: |
           set -euo pipefail
-          title="Harbor $TAG"
+          title="Harbor ${TAG#v}"
           flags=()
-          if [ "$CHANNEL" = "beta" ]; then flags+=(--prerelease --latest=false); fi
+          if [ "$CHANNEL" = "beta" ]; then flags+=(--prerelease --latest=false); else flags+=(--latest); fi
           assets=(update-out/harbor-shipyard-v*.exe update-out/harbor-shipyard-v*.exe.sig release-out/Harbor-Setup-Windows.exe)
           if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release upload "$TAG" "${assets[@]}" --repo "$GITHUB_REPOSITORY" --clobber
@@ -242,3 +250,29 @@ jobs:
           fi
           gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json url,isPrerelease,assets \
             --jq '"\(.url) prerelease=\(.isPrerelease) assets=\([.assets[].name] | join(", "))"'
+
+      - name: Publish the one-time bridge for older installs
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          case " $BRIDGE_TAGS " in *" $TAG "*) ;; *) echo "No bridge for $TAG."; exit 0 ;; esac
+          [[ "$TAG" =~ ^v([0-9]+\.[0-9]+\.[0-9]+)\.([0-9]+)$ ]] || { echo "::error::$TAG is not four-part."; exit 1; }
+          bridge="v${BASH_REMATCH[1]}-beta.${BASH_REMATCH[2]}"
+          assets=(update-out/harbor-shipyard-v*.exe update-out/harbor-shipyard-v*.exe.sig release-out/Harbor-Setup-Windows.exe)
+          {
+            echo "Same build as Harbor ${TAG#v}, published once so copies installed before ${TAG#v} can update in place."
+            echo
+            cat "$RUNNER_TEMP/notes.md"
+          } > "$RUNNER_TEMP/bridge-notes.md"
+          if gh release view "$bridge" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$bridge" "${assets[@]}" --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            gh release create "$bridge" "${assets[@]}" --repo "$GITHUB_REPOSITORY" \
+              --title "Harbor ${TAG#v} (update for older installs)" --notes-file "$RUNNER_TEMP/bridge-notes.md" \
+              --prerelease --latest=false
+          fi
+          # Keep the four-part release as Latest.
+          gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --latest
